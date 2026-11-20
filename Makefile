@@ -59,20 +59,36 @@ dev:
 # ─── Install ──────────────────────────────────────────────────────────────────
 install: build
 	@echo "==> Installing to $(BINDIR)..."
-	@mkdir -p $(BINDIR) $(ICONDIR) $(DESKTOPDIR)
+	@mkdir -p $(BINDIR) $(ICONDIR) $(DESKTOPDIR) $(HOME)/.local/share/pixmaps
 	@install -m755 build/bin/$(PKGNAME) $(BINDIR)/$(PKGNAME)
 	@install -m644 dist/icons/$(PKGNAME).png $(ICONDIR)/$(PKGNAME).png
-	@sed "s|^Exec=.*|Exec=$(BINDIR)/$(PKGNAME)|g" dist/$(PKGNAME).desktop \
-	    > $(DESKTOPDIR)/$(PKGNAME).desktop
+	@install -m644 dist/icons/$(PKGNAME).png $(HOME)/.local/share/pixmaps/$(PKGNAME).png
+	@sed -e "s|^Exec=.*|Exec=$(BINDIR)/$(PKGNAME)|g" \
+	     -e "s|^Icon=.*|Icon=$(ICONDIR)/$(PKGNAME).png|g" \
+	     dist/$(PKGNAME).desktop > $(DESKTOPDIR)/$(PKGNAME).desktop
+	@chmod 644 $(DESKTOPDIR)/$(PKGNAME).desktop
 	@update-desktop-database $(DESKTOPDIR) 2>/dev/null || true
+	@gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor 2>/dev/null || true
+	@DESKTOP_DIR="$$(command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir DESKTOP || echo "$(HOME)/Desktop")"; \
+	 if [ -d "$$DESKTOP_DIR" ]; then \
+	     cp $(DESKTOPDIR)/$(PKGNAME).desktop "$$DESKTOP_DIR/$(PKGNAME).desktop"; \
+	     chmod +x "$$DESKTOP_DIR/$(PKGNAME).desktop"; \
+	     command -v gio >/dev/null 2>&1 && gio set "$$DESKTOP_DIR/$(PKGNAME).desktop" metadata::trusted true 2>/dev/null || true; \
+	     echo "==> Desktop shortcut created: $$DESKTOP_DIR/$(PKGNAME).desktop"; \
+	 fi
 	@echo "==> Installed! Run: $(PKGNAME)"
 
 # ─── Uninstall ────────────────────────────────────────────────────────────────
 uninstall:
+	@echo "==> Uninstalling $(PKGNAME)..."
 	@rm -f $(BINDIR)/$(PKGNAME)
 	@rm -f $(ICONDIR)/$(PKGNAME).png
+	@rm -f $(HOME)/.local/share/pixmaps/$(PKGNAME).png
 	@rm -f $(DESKTOPDIR)/$(PKGNAME).desktop
+	@DESKTOP_DIR="$$(command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir DESKTOP || echo "$(HOME)/Desktop")"; \
+	 rm -f "$$DESKTOP_DIR/$(PKGNAME).desktop"
 	@update-desktop-database $(DESKTOPDIR) 2>/dev/null || true
+	@gtk-update-icon-cache -f -t $(HOME)/.local/share/icons/hicolor 2>/dev/null || true
 	@echo "==> Uninstalled $(PKGNAME)"
 
 # ─── Arch Package (.pkg.tar.zst via makepkg) ──────────────────────────────────
@@ -104,6 +120,7 @@ release-tar: build
 	@cp dist/$(PKGNAME).desktop       dist/release/$(PKGNAME)-$(VERSION)-linux-$(ARCH)/
 	@cp dist/icons/$(PKGNAME).png     dist/release/$(PKGNAME)-$(VERSION)-linux-$(ARCH)/
 	@cp install.sh                    dist/release/$(PKGNAME)-$(VERSION)-linux-$(ARCH)/
+	@cp uninstall.sh                  dist/release/$(PKGNAME)-$(VERSION)-linux-$(ARCH)/
 	@cp README.md                     dist/release/$(PKGNAME)-$(VERSION)-linux-$(ARCH)/
 	@cd dist/release && tar -czf $(PKGNAME)-$(VERSION)-linux-$(ARCH).tar.gz \
 	    $(PKGNAME)-$(VERSION)-linux-$(ARCH)/

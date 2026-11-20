@@ -250,6 +250,12 @@ func (m *Manager) UninstallPackage(pkgName, backend string) (string, error) {
 
 	switch backend {
 	case "flatpak":
+		// First try user flatpak uninstallation, fallback to general
+		cmdUser := exec.Command("flatpak", "uninstall", "-y", "--user", pkgName)
+		out, err := cmdUser.CombinedOutput()
+		if err == nil {
+			return string(out), nil
+		}
 		cmd = exec.Command("flatpak", "uninstall", "-y", pkgName)
 	case "pacman":
 		cmd = exec.Command("pkexec", "pacman", "-R", "--noconfirm", pkgName)

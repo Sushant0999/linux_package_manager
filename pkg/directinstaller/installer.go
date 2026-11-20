@@ -167,6 +167,9 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 			return models.InstallResult{}, err
 		}
 		_ = os.Chmod(destBinary, 0755)
+
+		// Extract authentic embedded .DirIcon / png and .desktop from AppImage
+		extractAppImageMetadata(destBinary, targetAppDir, cleanName)
 	} else if isZip {
 		appType = "zip"
 		if err := extractZip(filePath, targetAppDir); err != nil {
@@ -225,40 +228,57 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 	// 4. Symlink to ~/.local/bin/<cleanName>
 	home, _ := os.UserHomeDir()
 	binDir := filepath.Join(home, ".local", "bin")
+	_ = os.MkdirAll(binDir, 0755)
 	symlinkPath := filepath.Join(binDir, cleanName)
 	_ = os.Remove(symlinkPath) // remove previous if exists
 	if err := os.Symlink(executablePath, symlinkPath); err != nil {
 		return models.InstallResult{}, fmt.Errorf("failed to symlink binary: %w", err)
 	}
 
-	// 5. Desktop Entry Integration
+	// 5. Icon and Desktop Entry Integration
+	installedIcons := installIconToUserDirs(iconPath, cleanName)
+
+	// Pick the best desktop icon reference (prefer installed pixmap/hicolor path or fallback iconPath)
+	desktopIconTarget := iconPath
+	if len(installedIcons) > 0 {
+		desktopIconTarget = installedIcons[0]
+	}
+
 	appsLauncherDir := filepath.Join(home, ".local", "share", "applications")
+	_ = os.MkdirAll(appsLauncherDir, 0755)
 	finalDesktopPath := filepath.Join(appsLauncherDir, cleanName+".desktop")
 
 	if desktopFile != "" {
 		// Update existing desktop file with correct paths
-		_ = updateDesktopEntry(desktopFile, finalDesktopPath, symlinkPath, iconPath, cleanName)
+		_ = updateDesktopEntry(desktopFile, finalDesktopPath, symlinkPath, desktopIconTarget, cleanName, targetAppDir)
 	} else {
 		// Auto-generate modern .desktop file
-		_ = generateDesktopEntry(finalDesktopPath, cleanName, symlinkPath, iconPath)
+		_ = generateDesktopEntry(finalDesktopPath, cleanName, symlinkPath, desktopIconTarget, targetAppDir)
 	}
 
-	// Refresh desktop database if available
+	// Create desktop shortcut on ~/Desktop if Desktop directory exists
+	desktopShortcutPath := createDesktopShortcut(finalDesktopPath, cleanName)
+
+	// Refresh desktop database and icon cache if available
 	_ = exec.Command("update-desktop-database", appsLauncherDir).Run()
+	hicolorRoot := filepath.Join(home, ".local", "share", "icons", "hicolor")
+	_ = exec.Command("gtk-update-icon-cache", "-f", "-t", hicolorRoot).Run()
 
 	// 6. Record in Manifest Store
 	installedApp := models.InstalledApp{
-		Name:           cleanName,
-		DisplayName:    strings.Title(cleanName),
-		Version:        extractVersionFromFileName(baseName),
-		Source:         appType,
-		SourceURL:      sourceURL,
-		InstallDir:     targetAppDir,
-		ExecutablePath: executablePath,
-		DesktopEntry:   finalDesktopPath,
-		IconPath:       iconPath,
-		InstalledAt:    time.Now(),
-		Symlinks:       []string{symlinkPath},
+		Name:            cleanName,
+		DisplayName:     formatDisplayName(cleanName),
+		Version:         extractVersionFromFileName(baseName),
+		Source:          appType,
+		SourceURL:       sourceURL,
+		InstallDir:      targetAppDir,
+		ExecutablePath:  executablePath,
+		DesktopEntry:    finalDesktopPath,
+		DesktopShortcut: desktopShortcutPath,
+		IconPath:        iconPath,
+		InstalledIcons:  installedIcons,
+		InstalledAt:     time.Now(),
+		Symlinks:        []string{symlinkPath},
 	}
 	_ = in.store.SaveApp(installedApp)
 
@@ -271,22 +291,23 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 	}
 
 	return models.InstallResult{
-		Success:      true,
-		AppName:      cleanName,
-		Version:      installedApp.Version,
-		Executable:   symlinkPath,
-		DesktopFile:  finalDesktopPath,
-		Symlinks:     []string{symlinkPath},
-		InstalledDir: targetAppDir,
-		Message:      "Application installed and integrated successfully",
+		Success:         true,
+		AppName:         cleanName,
+		Version:         installedApp.Version,
+		Executable:      symlinkPath,
+		DesktopFile:     finalDesktopPath,
+		DesktopShortcut: desktopShortcutPath,
+		Symlinks:        []string{symlinkPath},
+		InstalledDir:    targetAppDir,
+		Message:         "Application installed and integrated successfully",
 	}, nil
 }
 
 // inspectAppDir searches for the best executable, icon, and desktop entry
 func inspectAppDir(dir string, appName string) (string, string, string) {
 	var candidates []string
-	var desktopFile string
-	var iconFile string
+	var desktopFiles []string
+	var iconFiles []string
 
 	_ = filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
 		if err != nil || info == nil {
@@ -299,15 +320,13 @@ func inspectAppDir(dir string, appName string) (string, string, string) {
 		lower := strings.ToLower(info.Name())
 
 		// Detect desktop file
-		if strings.HasSuffix(lower, ".desktop") && desktopFile == "" {
-			desktopFile = p
+		if strings.HasSuffix(lower, ".desktop") {
+			desktopFiles = append(desktopFiles, p)
 		}
 
-		// Detect icon file (.png or .svg)
-		if (strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".svg")) && iconFile == "" {
-			if strings.Contains(lower, "icon") || strings.Contains(lower, appName) || strings.Contains(p, "icons") {
-				iconFile = p
-			}
+		// Detect icon file (.png, .svg)
+		if strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".svg") {
+			iconFiles = append(iconFiles, p)
 		}
 
 		// Check if executable
@@ -317,16 +336,32 @@ func inspectAppDir(dir string, appName string) (string, string, string) {
 		return nil
 	})
 
-	if len(candidates) == 0 {
-		return "", desktopFile, iconFile
+	// Best desktop file
+	var bestDesktop string
+	for _, df := range desktopFiles {
+		base := strings.ToLower(filepath.Base(df))
+		if strings.Contains(base, strings.ToLower(appName)) {
+			bestDesktop = df
+			break
+		}
+	}
+	if bestDesktop == "" && len(desktopFiles) > 0 {
+		bestDesktop = desktopFiles[0]
 	}
 
-	// Prioritize:
+	// Best icon file
+	bestIcon := pickBestIcon(iconFiles, appName)
+
+	if len(candidates) == 0 {
+		return "", bestDesktop, bestIcon
+	}
+
+	// Prioritize executables:
 	// 1. Matches appName exactly or appName.AppImage
 	for _, c := range candidates {
 		base := strings.ToLower(filepath.Base(c))
 		if base == strings.ToLower(appName) || base == strings.ToLower(appName)+".appimage" {
-			return c, desktopFile, iconFile
+			return c, bestDesktop, bestIcon
 		}
 	}
 
@@ -334,19 +369,19 @@ func inspectAppDir(dir string, appName string) (string, string, string) {
 	for _, c := range candidates {
 		base := strings.ToLower(filepath.Base(c))
 		if strings.Contains(base, strings.ToLower(appName)) {
-			return c, desktopFile, iconFile
+			return c, bestDesktop, bestIcon
 		}
 	}
 
 	// 3. In a 'bin' directory
 	for _, c := range candidates {
 		if strings.Contains(c, "/bin/") {
-			return c, desktopFile, iconFile
+			return c, bestDesktop, bestIcon
 		}
 	}
 
 	// Fallback to first executable candidate
-	return candidates[0], desktopFile, iconFile
+	return candidates[0], bestDesktop, bestIcon
 }
 
 // isExecutable checks if file is an ELF binary or has executable bits/shebang
@@ -516,7 +551,7 @@ func sanitizeAppName(customName, baseName string) string {
 		name = strings.TrimSuffix(name, ext)
 	}
 	// Remove common architecture and OS tags
-	for _, tag := range []string{"-linux-amd64", "-linux-x86_64", "_amd64", "_x86_64", "-linux64", "-linux", "_linux"} {
+	for _, tag := range []string{"-linux-amd64", "-linux-x86_64", "-linux-aarch64", "-linux-arm64", "_amd64", "_x86_64", "_aarch64", "-x86_64", "-amd64", "-aarch64", "-arm64", "-linux64", "-linux", "_linux"} {
 		name = strings.TrimSuffix(name, tag)
 	}
 	// Strip version numbers if at end e.g. "neovim-0.10.0" -> "neovim"
@@ -541,11 +576,204 @@ func extractVersionFromFileName(fileName string) string {
 	return "latest"
 }
 
-func generateDesktopEntry(destPath, appName, execPath, iconPath string) error {
-	displayName := strings.Title(appName)
+func formatDisplayName(appName string) string {
+	if appName == "" {
+		return "Application"
+	}
+	r := []rune(appName)
+	return strings.ToUpper(string(r[0])) + string(r[1:])
+}
+
+func extractAppImageMetadata(appImagePath, targetDir, cleanName string) (string, string) {
+	tmpDir, err := os.MkdirTemp("", "omnipack_appimage_*")
+	if err != nil {
+		return "", ""
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// Try extracting .desktop, .DirIcon, and icon png files
+	cmd := exec.Command(appImagePath, "--appimage-extract", "*.desktop")
+	cmd.Dir = tmpDir
+	cmd.Env = append(os.Environ(), "APPIMAGE_EXTRACT_AND_RUN=1")
+	_ = cmd.Run()
+
+	cmdIcon := exec.Command(appImagePath, "--appimage-extract", ".DirIcon")
+	cmdIcon.Dir = tmpDir
+	cmdIcon.Env = append(os.Environ(), "APPIMAGE_EXTRACT_AND_RUN=1")
+	_ = cmdIcon.Run()
+
+	cmdPng := exec.Command(appImagePath, "--appimage-extract", "*.png")
+	cmdPng.Dir = tmpDir
+	cmdPng.Env = append(os.Environ(), "APPIMAGE_EXTRACT_AND_RUN=1")
+	_ = cmdPng.Run()
+
+	var desktopFile string
+	var iconFile string
+
+	squashRoot := filepath.Join(tmpDir, "squashfs-root")
+	if info, err := os.Stat(squashRoot); err == nil && info.IsDir() {
+		desktops, _ := filepath.Glob(filepath.Join(squashRoot, "*.desktop"))
+		if len(desktops) > 0 {
+			targetDesktop := filepath.Join(targetDir, filepath.Base(desktops[0]))
+			if err := copyFile(desktops[0], targetDesktop); err == nil {
+				desktopFile = targetDesktop
+			}
+		}
+
+		dirIcon := filepath.Join(squashRoot, ".DirIcon")
+		if _, err := os.Stat(dirIcon); err == nil {
+			targetIcon := filepath.Join(targetDir, cleanName+".png")
+			if err := copyFile(dirIcon, targetIcon); err == nil {
+				iconFile = targetIcon
+			}
+		} else {
+			pngs, _ := filepath.Glob(filepath.Join(squashRoot, "*.png"))
+			if len(pngs) > 0 {
+				targetIcon := filepath.Join(targetDir, cleanName+".png")
+				if err := copyFile(pngs[0], targetIcon); err == nil {
+					iconFile = targetIcon
+				}
+			}
+		}
+	}
+
+	return desktopFile, iconFile
+}
+
+func pickBestIcon(iconFiles []string, appName string) string {
+	if len(iconFiles) == 0 {
+		return ""
+	}
+
+	appLower := strings.ToLower(appName)
+	bestScore := -1
+	bestIcon := ""
+
+	for _, p := range iconFiles {
+		base := strings.ToLower(filepath.Base(p))
+		score := 0
+
+		// Exact match without extension
+		baseNoExt := strings.TrimSuffix(strings.TrimSuffix(base, ".png"), ".svg")
+		if baseNoExt == appLower {
+			score += 100
+		} else if strings.Contains(baseNoExt, appLower) {
+			score += 50
+		}
+
+		if strings.Contains(base, "icon") {
+			score += 30
+		}
+		if strings.Contains(base, "logo") {
+			score += 20
+		}
+		if strings.Contains(p, "pixmaps") {
+			score += 25
+		}
+		if strings.Contains(p, "256x256") || strings.Contains(p, "512x512") || strings.Contains(p, "scalable") {
+			score += 35
+		} else if strings.Contains(p, "128x128") || strings.Contains(p, "64x64") || strings.Contains(p, "48x48") {
+			score += 15
+		}
+
+		if score > bestScore {
+			bestScore = score
+			bestIcon = p
+		}
+	}
+
+	if bestIcon != "" {
+		return bestIcon
+	}
+	return iconFiles[0]
+}
+
+func installIconToUserDirs(sourceIconPath, appName string) []string {
+	if sourceIconPath == "" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+
+	ext := filepath.Ext(sourceIconPath)
+	if ext == "" {
+		ext = ".png"
+	}
+	targetFileName := appName + ext
+
+	hicolorDir := filepath.Join(home, ".local", "share", "icons", "hicolor", "256x256", "apps")
+	pixmapsDir := filepath.Join(home, ".local", "share", "pixmaps")
+	_ = os.MkdirAll(hicolorDir, 0755)
+	_ = os.MkdirAll(pixmapsDir, 0755)
+
+	var installed []string
+
+	destHicolor := filepath.Join(hicolorDir, targetFileName)
+	if err := copyFile(sourceIconPath, destHicolor); err == nil {
+		_ = os.Chmod(destHicolor, 0644)
+		installed = append(installed, destHicolor)
+	}
+
+	destPixmap := filepath.Join(pixmapsDir, targetFileName)
+	if err := copyFile(sourceIconPath, destPixmap); err == nil {
+		_ = os.Chmod(destPixmap, 0644)
+		installed = append(installed, destPixmap)
+	}
+
+	return installed
+}
+
+func getDesktopDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+
+	// Try xdg-user-dir
+	if out, err := exec.Command("xdg-user-dir", "DESKTOP").Output(); err == nil {
+		dir := strings.TrimSpace(string(out))
+		if dir != "" && dir != home {
+			if stat, err := os.Stat(dir); err == nil && stat.IsDir() {
+				return dir
+			}
+		}
+	}
+
+	desktop := filepath.Join(home, "Desktop")
+	if stat, err := os.Stat(desktop); err == nil && stat.IsDir() {
+		return desktop
+	}
+
+	return ""
+}
+
+func createDesktopShortcut(desktopSourcePath, appName string) string {
+	desktopDir := getDesktopDir()
+	if desktopDir == "" {
+		return ""
+	}
+
+	targetPath := filepath.Join(desktopDir, appName+".desktop")
+	if err := copyFile(desktopSourcePath, targetPath); err != nil {
+		return ""
+	}
+	_ = os.Chmod(targetPath, 0755)
+	_ = exec.Command("gio", "set", targetPath, "metadata::trusted", "true").Run()
+	return targetPath
+}
+
+func generateDesktopEntry(destPath, appName, execPath, iconPath, workDir string) error {
+	displayName := formatDisplayName(appName)
 	icon := iconPath
 	if icon == "" {
 		icon = "application-x-executable"
+	}
+
+	pathLine := ""
+	if workDir != "" {
+		pathLine = fmt.Sprintf("Path=%s\n", workDir)
 	}
 
 	content := fmt.Sprintf(`[Desktop Entry]
@@ -553,40 +781,69 @@ Type=Application
 Name=%s
 GenericName=%s Application
 Comment=Installed via Omnipack
-Exec=%s
-Icon=%s
+Exec=%s %%U
+%sIcon=%s
 Terminal=false
 Categories=Utility;Application;
 StartupNotify=true
-`, displayName, displayName, execPath, icon)
+StartupWMClass=%s
+`, displayName, displayName, execPath, pathLine, icon, appName)
 
 	return os.WriteFile(destPath, []byte(content), 0644)
 }
 
-func updateDesktopEntry(sourcePath, destPath, execPath, iconPath, appName string) error {
+func updateDesktopEntry(sourcePath, destPath, execPath, iconPath, appName, workDir string) error {
 	data, err := os.ReadFile(sourcePath)
 	if err != nil {
-		return generateDesktopEntry(destPath, appName, execPath, iconPath)
+		return generateDesktopEntry(destPath, appName, execPath, iconPath, workDir)
 	}
 
 	lines := strings.Split(string(data), "\n")
 	var newLines []string
 	hasExec := false
+	hasIcon := false
+	hasPath := false
+	hasWMClass := false
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "Exec=") {
-			newLines = append(newLines, "Exec="+execPath)
+			newLines = append(newLines, "Exec="+execPath+" %U")
 			hasExec = true
-		} else if strings.HasPrefix(trimmed, "Icon=") && iconPath != "" {
-			newLines = append(newLines, "Icon="+iconPath)
+		} else if strings.HasPrefix(trimmed, "TryExec=") {
+			// Update TryExec to point to installed executable so desktop managers do not hide it
+			newLines = append(newLines, "TryExec="+execPath)
+		} else if strings.HasPrefix(trimmed, "Icon=") {
+			if iconPath != "" {
+				newLines = append(newLines, "Icon="+iconPath)
+			} else {
+				newLines = append(newLines, "Icon=application-x-executable")
+			}
+			hasIcon = true
+		} else if strings.HasPrefix(trimmed, "Path=") {
+			if workDir != "" {
+				newLines = append(newLines, "Path="+workDir)
+			}
+			hasPath = true
+		} else if strings.HasPrefix(trimmed, "StartupWMClass=") {
+			hasWMClass = true
+			newLines = append(newLines, line)
 		} else {
 			newLines = append(newLines, line)
 		}
 	}
 
 	if !hasExec {
-		newLines = append(newLines, "Exec="+execPath)
+		newLines = append(newLines, "Exec="+execPath+" %U")
+	}
+	if !hasIcon && iconPath != "" {
+		newLines = append(newLines, "Icon="+iconPath)
+	}
+	if !hasPath && workDir != "" {
+		newLines = append(newLines, "Path="+workDir)
+	}
+	if !hasWMClass {
+		newLines = append(newLines, "StartupWMClass="+appName)
 	}
 
 	return os.WriteFile(destPath, []byte(strings.Join(newLines, "\n")), 0644)

@@ -101,6 +101,7 @@ jobs:
           cp omnipack_${{ steps.version.outputs.VERSION }}_amd64.deb dist/packages/
           cp omnipack-${{ steps.version.outputs.VERSION }}-x86_64.AppImage dist/packages/
           cp install.sh dist/packages/
+          cp uninstall.sh dist/packages/
           cd dist/packages
           sha256sum * > checksums.txt
           cat checksums.txt

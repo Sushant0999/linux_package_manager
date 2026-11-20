@@ -1,5 +1,6 @@
 import './style.css';
 import './app.css';
+import omnipackLogo from './assets/images/omnipack-logo.png';
 
 // Wails backend bridge - only available in production build
 // In dev mode, we mock these for UI iteration
@@ -57,6 +58,8 @@ function createMockBackend() {
     SelectArchiveFile: async () => '/home/user/downloads/example-v1.0.tar.gz',
     UninstallApp: async () => {},
     InstallSystemPackage: async (pkg, backend) => `Successfully installed ${pkg} via ${backend}`,
+    CreateOmnipackDesktopIcon: async () => ({ success: true, message: 'Omnipack desktop icon created!' }),
+    CreateAppDesktopIcon: async (name) => ({ success: true, message: `Desktop icon created for ${name}!` }),
     LaunchApp: async () => {},
     OpenAppDirectory: async () => {},
     CleanCache: async () => ({ success: true, message: 'Cache cleaned' }),
@@ -342,6 +345,10 @@ function handleInstallResult(result) {
     state.lastInstallResult = result;
     showToast(`✓ ${result.appName} installed successfully!`, 'success');
     addLog(`Installed: ${result.appName} → ${result.executable}`, 'success');
+    if (result.desktopShortcut) {
+      addLog(`Desktop shortcut: ${result.desktopShortcut}`, 'info');
+    }
+    loadInstalledApps();
   } else {
     handleInstallError(result.message || 'Installation failed');
   }
@@ -446,6 +453,10 @@ window.installSystemPkg = async function(pkgName, pkgBackend) {
     const out = await backend.InstallSystemPackage(pkgName, pkgBackend);
     showToast(`${pkgName} installed!`, 'success');
     addLog(out, 'success');
+    const found = state.searchResults.find(p => p.name === pkgName);
+    if (found) found.installed = true;
+    renderSearchResults(state.searchResults);
+    loadInstalledApps();
   } catch (err) {
     showToast(`Failed: ${err.message || err}`, 'error', 6000);
     addLog(`Install error: ${err.message || err}`, 'error');
@@ -517,6 +528,7 @@ function renderInstalledApps(apps) {
           <button class="btn btn-success btn-sm" title="Launch" onclick="launchApp('${escAttr(app.name)}')">▶ Launch</button>
           <button class="btn btn-secondary btn-sm btn-icon" title="Open folder" onclick="openAppDir('${escAttr(app.name)}')">📂</button>
         ` : ''}
+        <button class="btn btn-secondary btn-sm" title="Add shortcut to ~/Desktop" onclick="createDesktopIcon('${escAttr(app.name)}')">🖥️ Desktop</button>
         <button class="btn btn-danger btn-sm" onclick="uninstallApp('${escAttr(app.name)}', '${escAttr(app.source)}')">🗑 Remove</button>
       </div>
     </div>`;
@@ -546,12 +558,37 @@ window.uninstallApp = async function(name, source) {
     await backend.UninstallApp(name, source);
     showToast(`${name} removed.`, 'success');
     addLog(`Uninstalled: ${name}`, 'info');
-    state.installedApps = state.installedApps.filter(a => a.name !== name);
-    renderInstalledApps(state.installedApps);
-    document.getElementById('installed-count').textContent = state.installedApps.length;
+    await loadInstalledApps();
+    const found = state.searchResults.find(p => p.name === name);
+    if (found) {
+      found.installed = false;
+      renderSearchResults(state.searchResults);
+    }
   } catch (err) {
     showToast(`Uninstall failed: ${err.message || err}`, 'error');
     addLog(`Uninstall error: ${err.message || err}`, 'error');
+  }
+};
+
+window.createDesktopIcon = async function(appName) {
+  try {
+    const res = await backend.CreateAppDesktopIcon(appName);
+    showToast(res?.message || `Desktop icon created for ${appName}!`, 'success');
+    addLog(`Created desktop icon for ${appName}`, 'success');
+  } catch (err) {
+    showToast(`Failed: ${err.message || err}`, 'error');
+    addLog(`Desktop icon error: ${err.message || err}`, 'error');
+  }
+};
+
+window.createOmnipackDesktopIcon = async function() {
+  try {
+    const res = await backend.CreateOmnipackDesktopIcon();
+    showToast(res?.message || 'Omnipack desktop icon created!', 'success');
+    addLog('Created Omnipack desktop icon on ~/Desktop and applications menu', 'success');
+  } catch (err) {
+    showToast(`Failed: ${err.message || err}`, 'error');
+    addLog(`Omnipack desktop icon error: ${err.message || err}`, 'error');
   }
 };
 
@@ -632,10 +669,10 @@ function buildShell() {
       <aside class="sidebar">
         <div class="sidebar-logo">
           <div class="sidebar-logo-inner">
-            <div class="sidebar-logo-icon">📦</div>
+            <img src="${omnipackLogo}" alt="Omnipack" class="sidebar-logo-img"/>
             <div class="sidebar-logo-text">
               <span class="sidebar-logo-name">Omnipack</span>
-              <span class="sidebar-logo-sub">App Manager</span>
+              <span class="sidebar-logo-sub">Universal Manager</span>
             </div>
           </div>
         </div>
@@ -678,7 +715,10 @@ function buildShell() {
       <div class="main-content">
         <!-- Topbar -->
         <div class="topbar">
-          <div class="topbar-title" id="topbar-title">📥 Sideload &amp; Install</div>
+          <div class="topbar-left">
+            <img src="${omnipackLogo}" alt="Omnipack" class="topbar-mini-logo"/>
+            <div class="topbar-title" id="topbar-title">📥 Sideload &amp; Install</div>
+          </div>
         </div>
 
         <!-- Panels -->
@@ -898,6 +938,21 @@ function buildShell() {
 
             <div class="card">
               <div class="card-header">
+                <span class="card-header-icon">🖥️</span>
+                <h2>Omnipack Desktop Integration</h2>
+              </div>
+              <div class="card-body flex-col gap-3">
+                <p style="font-size:13px;color:var(--text-secondary)">
+                  Create or refresh the Omnipack desktop launcher in your application menu and shortcut on your Desktop (<code style="font-family:var(--font-mono);color:var(--indigo-400)">~/Desktop/omnipack.desktop</code>).
+                </p>
+                <div>
+                  <button class="btn btn-primary" onclick="createOmnipackDesktopIcon()">🖥️ Create Omnipack Desktop Icon</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
                 <span class="card-header-icon">📋</span>
                 <h2>How Sideloading Works</h2>
               </div>
@@ -980,15 +1035,46 @@ function listenForLogs() {
 }
 
 // ----------------------------------------------------------------
+// Splash Screen Management
+// ----------------------------------------------------------------
+function setSplashProgress(percent, msg) {
+  const fill = document.getElementById('splash-progress-fill');
+  const status = document.getElementById('splash-status');
+  if (fill) fill.style.width = `${percent}%`;
+  if (status && msg) status.textContent = msg;
+}
+
+function dismissSplashScreen() {
+  const splash = document.getElementById('splash-screen');
+  if (!splash) return;
+  setSplashProgress(100, 'Ready');
+  setTimeout(() => {
+    splash.classList.add('splash-hidden');
+    setTimeout(() => {
+      splash.remove();
+    }, 550);
+  }, 350);
+}
+
+// ----------------------------------------------------------------
 // Bootstrap
 // ----------------------------------------------------------------
 async function main() {
+  setSplashProgress(20, 'Building user interface...');
   buildShell();
   wireEvents();
+
+  setSplashProgress(45, 'Connecting to backend services...');
   await loadBackend();
   listenForLogs();
+
+  setSplashProgress(75, 'Detecting distribution & package managers...');
   await loadSystemInfo();
+
+  setSplashProgress(95, 'Finalizing system environment...');
   addLog('Omnipack ready.', 'success');
+
+  setTimeout(dismissSplashScreen, 500);
 }
 
 main();

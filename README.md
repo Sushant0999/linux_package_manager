@@ -61,6 +61,25 @@ cd omnipack-1.0.0-linux-x86_64
 bash install.sh
 ```
 
+## Uninstall
+
+### One-line uninstaller
+```bash
+bash install.sh --uninstall
+# Or with purge (removes configuration & downloads cache):
+bash install.sh --uninstall --purge
+```
+
+Or run the dedicated uninstall script:
+```bash
+bash uninstall.sh
+```
+
+If installed from source:
+```bash
+make uninstall
+```
+
 ## System Requirements
 
 | Component | Requirement |

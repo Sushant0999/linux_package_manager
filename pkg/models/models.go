@@ -27,18 +27,20 @@ type ProgressUpdate struct {
 
 // InstalledApp represents an application managed by Omnipack
 type InstalledApp struct {
-	Name           string    `json:"name"`
-	DisplayName    string    `json:"displayName"`
-	Version        string    `json:"version"`
-	Source         string    `json:"source"`         // "url", "archive", "appimage", "flatpak", "native"
-	SourceURL      string    `json:"sourceUrl,omitempty"`
-	InstallDir     string    `json:"installDir,omitempty"`
-	ExecutablePath string    `json:"executablePath,omitempty"`
-	DesktopEntry   string    `json:"desktopEntry,omitempty"`
-	IconPath       string    `json:"iconPath,omitempty"`
-	InstalledAt    time.Time `json:"installedAt"`
-	SizeMB         float64   `json:"sizeMb"`
-	Symlinks       []string  `json:"symlinks,omitempty"`
+	Name            string    `json:"name"`
+	DisplayName     string    `json:"displayName"`
+	Version         string    `json:"version"`
+	Source          string    `json:"source"`         // "url", "archive", "appimage", "flatpak", "native"
+	SourceURL       string    `json:"sourceUrl,omitempty"`
+	InstallDir      string    `json:"installDir,omitempty"`
+	ExecutablePath  string    `json:"executablePath,omitempty"`
+	DesktopEntry    string    `json:"desktopEntry,omitempty"`
+	DesktopShortcut string    `json:"desktopShortcut,omitempty"`
+	IconPath        string    `json:"iconPath,omitempty"`
+	InstalledIcons  []string  `json:"installedIcons,omitempty"`
+	InstalledAt     time.Time `json:"installedAt"`
+	SizeMB          float64   `json:"sizeMb"`
+	Symlinks        []string  `json:"symlinks,omitempty"`
 }
 
 // PackageResult represents search results from repositories
@@ -52,12 +54,13 @@ type PackageResult struct {
 
 // InstallResult returned when an app is installed
 type InstallResult struct {
-	Success        bool     `json:"success"`
-	AppName        string   `json:"appName"`
-	Version        string   `json:"version"`
-	Executable     string   `json:"executable"`
-	DesktopFile    string   `json:"desktopFile"`
-	Symlinks       []string `json:"symlinks"`
-	InstalledDir   string   `json:"installedDir"`
-	Message        string   `json:"message"`
+	Success         bool     `json:"success"`
+	AppName         string   `json:"appName"`
+	Version         string   `json:"version"`
+	Executable      string   `json:"executable"`
+	DesktopFile     string   `json:"desktopFile"`
+	DesktopShortcut string   `json:"desktopShortcut,omitempty"`
+	Symlinks        []string `json:"symlinks"`
+	InstalledDir    string   `json:"installedDir"`
+	Message         string   `json:"message"`
 }
