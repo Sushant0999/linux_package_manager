@@ -25,9 +25,12 @@ func TestManifestSaveAndUninstall(t *testing.T) {
 		appsDir:      appsDir,
 	}
 
-	// Create dummy app files
+	// Create dummy app files (including a read-only subdirectory to verify forced cleanup)
 	appDir := filepath.Join(appsDir, "testapp")
-	_ = os.MkdirAll(appDir, 0755)
+	roDir := filepath.Join(appDir, "readonly_sub")
+	_ = os.MkdirAll(roDir, 0755)
+	_ = os.WriteFile(filepath.Join(roDir, "locked.txt"), []byte("locked"), 0444)
+	_ = os.Chmod(roDir, 0555)
 	dummyBin := filepath.Join(appDir, "testapp_bin")
 	_ = os.WriteFile(dummyBin, []byte("echo hi"), 0755)
 

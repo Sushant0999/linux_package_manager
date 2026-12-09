@@ -334,11 +334,11 @@ function handleInstallResult(result) {
 
       const launchBtn = document.getElementById('sb-launch-btn');
       if (launchBtn) {
-        launchBtn.onclick = () => backend.LaunchApp(result.appName);
+        launchBtn.onclick = () => window.launchApp(result.appName);
       }
       const openBtn = document.getElementById('sb-open-dir-btn');
       if (openBtn) {
-        openBtn.onclick = () => backend.OpenAppDirectory(result.appName);
+        openBtn.onclick = () => window.openAppDir(result.appName);
       }
     }
 
@@ -440,7 +440,9 @@ function renderSearchResults(results) {
       <div class="pkg-meta">
         <span class="pkg-version">${escHtml(pkg.version || '')}</span>
         <span class="backend-badge ${escHtml(pkg.backend)}">${escHtml(pkg.backend)}</span>
-        ${!pkg.installed ? `<button class="btn btn-primary btn-sm" onclick="installSystemPkg('${escAttr(pkg.name)}', '${escAttr(pkg.backend)}')">Install</button>` : ''}
+        ${!pkg.installed
+          ? `<button class="btn btn-primary btn-sm" onclick="installSystemPkg('${escAttr(pkg.name)}', '${escAttr(pkg.backend)}')">Install</button>`
+          : `<button class="btn btn-danger btn-sm" onclick="uninstallApp('${escAttr(pkg.name)}', '${escAttr(pkg.backend)}', this)">Uninstall</button>`}
       </div>
     </div>
   `).join('')}</div>`;
@@ -524,12 +526,12 @@ function renderInstalledApps(apps) {
         </div>
       </div>
       <div class="app-card-actions">
+        <button class="btn btn-success btn-sm" title="Launch" onclick="launchApp('${escAttr(app.name)}')">▶ Launch</button>
         ${isDirectInstall ? `
-          <button class="btn btn-success btn-sm" title="Launch" onclick="launchApp('${escAttr(app.name)}')">▶ Launch</button>
           <button class="btn btn-secondary btn-sm btn-icon" title="Open folder" onclick="openAppDir('${escAttr(app.name)}')">📂</button>
         ` : ''}
         <button class="btn btn-secondary btn-sm" title="Add shortcut to ~/Desktop" onclick="createDesktopIcon('${escAttr(app.name)}')">🖥️ Desktop</button>
-        <button class="btn btn-danger btn-sm" onclick="uninstallApp('${escAttr(app.name)}', '${escAttr(app.source)}')">🗑 Remove</button>
+        <button class="btn btn-danger btn-sm" onclick="uninstallApp('${escAttr(app.name)}', '${escAttr(app.source)}', this)">🗑 Remove</button>
       </div>
     </div>`;
   }).join('')}</div>`;
@@ -539,8 +541,10 @@ window.launchApp = async function(name) {
   try {
     await backend.LaunchApp(name);
     showToast(`Launching ${name}…`, 'info', 2000);
+    addLog(`Launched: ${name}`, 'info');
   } catch (err) {
-    showToast(`Failed to launch: ${err.message || err}`, 'error');
+    showToast(`Failed to launch: ${err.message || err}`, 'error', 5000);
+    addLog(`Launch failed (${name}): ${err.message || err}`, 'error');
   }
 };
 
@@ -552,12 +556,61 @@ window.openAppDir = async function(name) {
   }
 };
 
-window.uninstallApp = async function(name, source) {
-  if (!confirm(`Cleanly uninstall "${name}"? This will remove the application, PATH symlinks, and desktop launcher.`)) return;
+function showConfirmModal(title, message, confirmLabel = 'Remove') {
+  return new Promise(resolve => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'confirm-modal-backdrop';
+    backdrop.innerHTML = `
+      <div class="confirm-modal" role="dialog" aria-modal="true">
+        <div class="confirm-modal-title">🗑️ ${escHtml(title)}</div>
+        <div class="confirm-modal-body">${escHtml(message)}</div>
+        <div class="confirm-modal-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="cm-cancel">Cancel</button>
+          <button type="button" class="btn btn-danger btn-sm" id="cm-confirm">${escHtml(confirmLabel)}</button>
+        </div>
+      </div>
+    `;
+
+    const cleanup = (result) => {
+      document.removeEventListener('keydown', onKey);
+      backdrop.remove();
+      resolve(result);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') cleanup(false);
+    };
+
+    backdrop.querySelector('#cm-cancel').addEventListener('click', () => cleanup(false));
+    backdrop.querySelector('#cm-confirm').addEventListener('click', () => cleanup(true));
+    backdrop.addEventListener('click', (e) => {
+      if (e.target === backdrop) cleanup(false);
+    });
+    document.addEventListener('keydown', onKey);
+
+    document.body.appendChild(backdrop);
+    backdrop.querySelector('#cm-confirm').focus();
+  });
+}
+
+window.uninstallApp = async function(name, source, btnEl) {
+  const isNativeOrFlatpak = ['flatpak', 'pacman', 'apt', 'dnf', 'snap'].includes(source);
+  const details = isNativeOrFlatpak
+    ? `Uninstall "${name}" via ${source} and remove any desktop shortcut created by Omnipack?`
+    : `Cleanly uninstall "${name}"? This will remove its application files, PATH symlinks, desktop menu launcher, desktop shortcut, and icons.`;
+
+  const confirmed = await showConfirmModal(`Uninstall ${name}`, details, 'Uninstall');
+  if (!confirmed) return;
+
+  const origText = btnEl ? btnEl.textContent : '';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = 'Removing…';
+  }
+
   try {
     await backend.UninstallApp(name, source);
-    showToast(`${name} removed.`, 'success');
-    addLog(`Uninstalled: ${name}`, 'info');
+    showToast(`${name} removed cleanly.`, 'success');
+    addLog(`Uninstalled: ${name} (${source})`, 'info');
     await loadInstalledApps();
     const found = state.searchResults.find(p => p.name === name);
     if (found) {
@@ -565,8 +618,12 @@ window.uninstallApp = async function(name, source) {
       renderSearchResults(state.searchResults);
     }
   } catch (err) {
-    showToast(`Uninstall failed: ${err.message || err}`, 'error');
-    addLog(`Uninstall error: ${err.message || err}`, 'error');
+    showToast(`Uninstall failed: ${err.message || err}`, 'error', 6000);
+    addLog(`Uninstall error (${name}): ${err.message || err}`, 'error');
+    if (btnEl && btnEl.isConnected) {
+      btnEl.disabled = false;
+      btnEl.textContent = origText || '🗑 Remove';
+    }
   }
 };
 

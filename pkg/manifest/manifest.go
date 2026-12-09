@@ -167,6 +167,12 @@ func (s *Store) UninstallApp(name string) error {
 	if home != "" {
 		appDesktopFallback := filepath.Join(home, ".local", "share", "applications", app.Name+".desktop")
 		_ = os.Remove(appDesktopFallback)
+		if app.DisplayName != "" && !strings.EqualFold(app.DisplayName, app.Name) {
+			displayDesktop := filepath.Join(home, ".local", "share", "applications", app.DisplayName+".desktop")
+			if desktopReferencesApp(displayDesktop, app) {
+				_ = os.Remove(displayDesktop)
+			}
+		}
 	}
 
 	// 3. Remove desktop shortcut on ~/Desktop
@@ -175,6 +181,12 @@ func (s *Store) UninstallApp(name string) error {
 	}
 	if desktopDir := getDesktopDir(); desktopDir != "" {
 		_ = os.Remove(filepath.Join(desktopDir, app.Name+".desktop"))
+		if app.DisplayName != "" && !strings.EqualFold(app.DisplayName, app.Name) {
+			displayShortcut := filepath.Join(desktopDir, app.DisplayName+".desktop")
+			if desktopReferencesApp(displayShortcut, app) {
+				_ = os.Remove(displayShortcut)
+			}
+		}
 	}
 
 	// 4. Remove installed icons
@@ -188,9 +200,11 @@ func (s *Store) UninstallApp(name string) error {
 		}
 	}
 
-	// 5. Remove application installation directory
+	// 5. Remove application installation directory (ensure owner-writable so read-only dirs don't fail)
 	if app.InstallDir != "" && app.InstallDir != "/" && app.InstallDir != "." && app.InstallDir != home {
-		_ = os.RemoveAll(app.InstallDir)
+		if err := removeAllForce(app.InstallDir); err != nil {
+			return fmt.Errorf("failed to remove install directory %s: %w", app.InstallDir, err)
+		}
 	}
 
 	// 6. Update desktop database and icon cache if available
@@ -238,4 +252,46 @@ func calculateDirSizeMB(path string) float64 {
 		return nil
 	})
 	return float64(totalBytes) / (1024 * 1024)
+}
+
+func removeAllForce(root string) error {
+	if err := os.RemoveAll(root); err == nil {
+		return nil
+	}
+	// Make read-only directories/files owner-writable, then retry
+	_ = filepath.Walk(root, func(p string, info fs.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if info.IsDir() {
+			_ = os.Chmod(p, info.Mode()|0700)
+		} else {
+			_ = os.Chmod(p, info.Mode()|0200)
+		}
+		return nil
+	})
+	return os.RemoveAll(root)
+}
+
+func desktopReferencesApp(desktopPath string, app models.InstalledApp) bool {
+	data, err := os.ReadFile(desktopPath)
+	if err != nil {
+		return false
+	}
+	content := string(data)
+	if app.InstallDir != "" && strings.Contains(content, app.InstallDir) {
+		return true
+	}
+	if app.ExecutablePath != "" && strings.Contains(content, app.ExecutablePath) {
+		return true
+	}
+	for _, sym := range app.Symlinks {
+		if sym != "" && strings.Contains(content, sym) {
+			return true
+		}
+	}
+	return false
 }

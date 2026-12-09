@@ -226,13 +226,15 @@ func (m *Manager) InstallPackage(pkgName, backend string) (string, error) {
 
 	switch backend {
 	case "flatpak":
-		cmd = exec.Command("flatpak", "install", "-y", "--user", pkgName)
+		cmd = exec.Command("flatpak", "install", "-y", "--noninteractive", "--user", pkgName)
 	case "pacman":
 		cmd = exec.Command("pkexec", "pacman", "-S", "--noconfirm", pkgName)
 	case "apt":
 		cmd = exec.Command("pkexec", "apt-get", "install", "-y", pkgName)
 	case "dnf":
 		cmd = exec.Command("pkexec", "dnf", "install", "-y", pkgName)
+	case "snap":
+		cmd = exec.Command("pkexec", "snap", "install", pkgName)
 	default:
 		return "", fmt.Errorf("unsupported package manager: %s", backend)
 	}
@@ -250,19 +252,21 @@ func (m *Manager) UninstallPackage(pkgName, backend string) (string, error) {
 
 	switch backend {
 	case "flatpak":
-		// First try user flatpak uninstallation, fallback to general
-		cmdUser := exec.Command("flatpak", "uninstall", "-y", "--user", pkgName)
+		// First try user flatpak uninstallation, fallback to system/general
+		cmdUser := exec.Command("flatpak", "uninstall", "-y", "--noninteractive", "--user", pkgName)
 		out, err := cmdUser.CombinedOutput()
 		if err == nil {
 			return string(out), nil
 		}
-		cmd = exec.Command("flatpak", "uninstall", "-y", pkgName)
+		cmd = exec.Command("flatpak", "uninstall", "-y", "--noninteractive", pkgName)
 	case "pacman":
 		cmd = exec.Command("pkexec", "pacman", "-R", "--noconfirm", pkgName)
 	case "apt":
 		cmd = exec.Command("pkexec", "apt-get", "remove", "-y", pkgName)
 	case "dnf":
 		cmd = exec.Command("pkexec", "dnf", "remove", "-y", pkgName)
+	case "snap":
+		cmd = exec.Command("pkexec", "snap", "remove", pkgName)
 	default:
 		return "", fmt.Errorf("unsupported package manager: %s", backend)
 	}

@@ -106,31 +106,31 @@ if [[ "$ACTION" == "uninstall" ]]; then
 
     info "Uninstalling $PKGNAME from $PREFIX..."
 
-    # 1. Remove binary
-    if [[ -f "$BINDIR/$PKGNAME" ]]; then
+    # 1. Remove binary (including symlinks)
+    if [[ -e "$BINDIR/$PKGNAME" || -L "$BINDIR/$PKGNAME" ]]; then
         rm -f "$BINDIR/$PKGNAME"
         success "Removed binary: $BINDIR/$PKGNAME"
     fi
 
     # 2. Remove desktop launcher
-    if [[ -f "$DESKTOPDIR/$PKGNAME.desktop" ]]; then
+    if [[ -e "$DESKTOPDIR/$PKGNAME.desktop" || -L "$DESKTOPDIR/$PKGNAME.desktop" ]]; then
         rm -f "$DESKTOPDIR/$PKGNAME.desktop"
         success "Removed application launcher: $DESKTOPDIR/$PKGNAME.desktop"
     fi
 
     # 3. Remove Desktop shortcut
     DESKTOP_DIR="$(get_desktop_dir)"
-    if [[ -f "$DESKTOP_DIR/$PKGNAME.desktop" ]]; then
+    if [[ -e "$DESKTOP_DIR/$PKGNAME.desktop" || -L "$DESKTOP_DIR/$PKGNAME.desktop" ]]; then
         rm -f "$DESKTOP_DIR/$PKGNAME.desktop"
         success "Removed desktop shortcut: $DESKTOP_DIR/$PKGNAME.desktop"
     fi
 
     # 4. Remove icons
-    if [[ -f "$ICONDIR/$PKGNAME.png" ]]; then
+    if [[ -e "$ICONDIR/$PKGNAME.png" || -L "$ICONDIR/$PKGNAME.png" ]]; then
         rm -f "$ICONDIR/$PKGNAME.png"
         success "Removed icon: $ICONDIR/$PKGNAME.png"
     fi
-    if [[ -f "$PIXMAPDIR/$PKGNAME.png" ]]; then
+    if [[ -e "$PIXMAPDIR/$PKGNAME.png" || -L "$PIXMAPDIR/$PKGNAME.png" ]]; then
         rm -f "$PIXMAPDIR/$PKGNAME.png"
         success "Removed pixmap: $PIXMAPDIR/$PKGNAME.png"
     fi
@@ -146,12 +146,10 @@ if [[ "$ACTION" == "uninstall" ]]; then
     # 6. Refresh desktop & icon caches
     command -v update-desktop-database &>/dev/null && \
         update-desktop-database "$DESKTOPDIR" 2>/dev/null || true
-    if [[ "$PREFIX" == "/usr/local" || "$PREFIX" == "/usr" ]]; then
+    HICOLOR_BASE="${ICONDIR%/256x256/apps}"
+    if [[ -d "$HICOLOR_BASE" ]]; then
         command -v gtk-update-icon-cache &>/dev/null && \
-            gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
-    else
-        command -v gtk-update-icon-cache &>/dev/null && \
-            gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+            gtk-update-icon-cache -f -t "$HICOLOR_BASE" 2>/dev/null || true
     fi
 
     echo ""

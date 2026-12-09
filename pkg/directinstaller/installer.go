@@ -150,13 +150,21 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 	if err := os.MkdirAll(targetAppDir, 0755); err != nil {
 		return models.InstallResult{}, fmt.Errorf("failed to create app dir: %w", err)
 	}
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			_ = os.RemoveAll(targetAppDir)
+		}
+	}()
 
 	// 2. Identify file format and extract / copy
-	isAppImage := strings.HasSuffix(strings.ToLower(baseName), ".appimage")
-	isZip := strings.HasSuffix(strings.ToLower(baseName), ".zip")
-	isTarGz := strings.HasSuffix(strings.ToLower(baseName), ".tar.gz") || strings.HasSuffix(strings.ToLower(baseName), ".tgz")
-	isTarXz := strings.HasSuffix(strings.ToLower(baseName), ".tar.xz")
-	isTarBz2 := strings.HasSuffix(strings.ToLower(baseName), ".tar.bz2")
+	lowerBase := strings.ToLower(baseName)
+	isAppImage := strings.HasSuffix(lowerBase, ".appimage")
+	isZip := strings.HasSuffix(lowerBase, ".zip")
+	isTarGz := strings.HasSuffix(lowerBase, ".tar.gz") || strings.HasSuffix(lowerBase, ".tgz")
+	isTarXz := strings.HasSuffix(lowerBase, ".tar.xz")
+	isTarBz2 := strings.HasSuffix(lowerBase, ".tar.bz2")
+	isDeb := strings.HasSuffix(lowerBase, ".deb")
 
 	var appType string
 
@@ -170,6 +178,11 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 
 		// Extract authentic embedded .DirIcon / png and .desktop from AppImage
 		extractAppImageMetadata(destBinary, targetAppDir, cleanName)
+	} else if isDeb {
+		appType = "deb"
+		if err := extractDeb(filePath, targetAppDir); err != nil {
+			return models.InstallResult{}, fmt.Errorf("failed to extract deb package: %w", err)
+		}
 	} else if isZip {
 		appType = "zip"
 		if err := extractZip(filePath, targetAppDir); err != nil {
@@ -247,13 +260,15 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 	appsLauncherDir := filepath.Join(home, ".local", "share", "applications")
 	_ = os.MkdirAll(appsLauncherDir, 0755)
 	finalDesktopPath := filepath.Join(appsLauncherDir, cleanName+".desktop")
+	workDir := filepath.Dir(executablePath)
 
+	// Use the direct executablePath in .desktop Exec= so relative wrapper scripts work reliably
 	if desktopFile != "" {
 		// Update existing desktop file with correct paths
-		_ = updateDesktopEntry(desktopFile, finalDesktopPath, symlinkPath, desktopIconTarget, cleanName, targetAppDir)
+		_ = updateDesktopEntry(desktopFile, finalDesktopPath, executablePath, desktopIconTarget, cleanName, workDir)
 	} else {
 		// Auto-generate modern .desktop file
-		_ = generateDesktopEntry(finalDesktopPath, cleanName, symlinkPath, desktopIconTarget, targetAppDir)
+		_ = generateDesktopEntry(finalDesktopPath, cleanName, executablePath, desktopIconTarget, workDir)
 	}
 
 	// Create desktop shortcut on ~/Desktop if Desktop directory exists
@@ -264,10 +279,17 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 	hicolorRoot := filepath.Join(home, ".local", "share", "icons", "hicolor")
 	_ = exec.Command("gtk-update-icon-cache", "-f", "-t", hicolorRoot).Run()
 
+	displayName := formatDisplayName(cleanName)
+	if customName != "" {
+		displayName = strings.TrimSpace(customName)
+	} else if parsedName := extractDesktopName(finalDesktopPath); parsedName != "" {
+		displayName = parsedName
+	}
+
 	// 6. Record in Manifest Store
 	installedApp := models.InstalledApp{
 		Name:            cleanName,
-		DisplayName:     formatDisplayName(cleanName),
+		DisplayName:     displayName,
 		Version:         extractVersionFromFileName(baseName),
 		Source:          appType,
 		SourceURL:       sourceURL,
@@ -280,7 +302,10 @@ func (in *Installer) InstallFromFile(filePath string, customName string, sourceU
 		InstalledAt:     time.Now(),
 		Symlinks:        []string{symlinkPath},
 	}
-	_ = in.store.SaveApp(installedApp)
+	if err := in.store.SaveApp(installedApp); err != nil {
+		return models.InstallResult{}, fmt.Errorf("failed to save install manifest: %w", err)
+	}
+	cleanupOnErr = false
 
 	if onProgress != nil {
 		onProgress(models.ProgressUpdate{
@@ -336,18 +361,8 @@ func inspectAppDir(dir string, appName string) (string, string, string) {
 		return nil
 	})
 
-	// Best desktop file
-	var bestDesktop string
-	for _, df := range desktopFiles {
-		base := strings.ToLower(filepath.Base(df))
-		if strings.Contains(base, strings.ToLower(appName)) {
-			bestDesktop = df
-			break
-		}
-	}
-	if bestDesktop == "" && len(desktopFiles) > 0 {
-		bestDesktop = desktopFiles[0]
-	}
+	// Best desktop file (ignore hidden / NoDisplay helper desktop entries when better ones exist)
+	bestDesktop := pickBestDesktopFile(desktopFiles, appName)
 
 	// Best icon file
 	bestIcon := pickBestIcon(iconFiles, appName)
@@ -356,47 +371,210 @@ func inspectAppDir(dir string, appName string) (string, string, string) {
 		return "", bestDesktop, bestIcon
 	}
 
-	// Prioritize executables:
-	// 1. Matches appName exactly or appName.AppImage
-	for _, c := range candidates {
-		base := strings.ToLower(filepath.Base(c))
-		if base == strings.ToLower(appName) || base == strings.ToLower(appName)+".appimage" {
-			return c, bestDesktop, bestIcon
-		}
-	}
-
-	// 2. Contains appName
-	for _, c := range candidates {
-		base := strings.ToLower(filepath.Base(c))
-		if strings.Contains(base, strings.ToLower(appName)) {
-			return c, bestDesktop, bestIcon
-		}
-	}
-
-	// 3. In a 'bin' directory
-	for _, c := range candidates {
-		if strings.Contains(c, "/bin/") {
-			return c, bestDesktop, bestIcon
-		}
-	}
-
-	// Fallback to first executable candidate
-	return candidates[0], bestDesktop, bestIcon
+	execHint := extractDesktopExecHint(bestDesktop)
+	bestExec := pickBestExecutable(candidates, appName, execHint, dir)
+	return bestExec, bestDesktop, bestIcon
 }
 
-// isExecutable checks if file is an ELF binary or has executable bits/shebang
+func isHelperDesktopFile(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.EqualFold(trimmed, "NoDisplay=true") || strings.EqualFold(trimmed, "Hidden=true") {
+			return true
+		}
+	}
+	return false
+}
+
+func pickBestDesktopFile(desktopFiles []string, appName string) string {
+	if len(desktopFiles) == 0 {
+		return ""
+	}
+	appLower := strings.ToLower(appName)
+	var visibleFiles []string
+	for _, df := range desktopFiles {
+		if !isHelperDesktopFile(df) {
+			visibleFiles = append(visibleFiles, df)
+		}
+	}
+	pool := visibleFiles
+	if len(pool) == 0 {
+		pool = desktopFiles
+	}
+
+	for _, df := range pool {
+		base := strings.ToLower(filepath.Base(df))
+		if strings.Contains(base, appLower) {
+			return df
+		}
+	}
+	return pool[0]
+}
+
+func extractDesktopExecHint(desktopPath string) string {
+	if desktopPath == "" {
+		return ""
+	}
+	data, err := os.ReadFile(desktopPath)
+	if err != nil {
+		return ""
+	}
+	inEntry := false
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inEntry = strings.EqualFold(trimmed, "[Desktop Entry]")
+			continue
+		}
+		if inEntry && strings.HasPrefix(trimmed, "Exec=") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "Exec="))
+			val = strings.Trim(val, `"'`)
+			fields := strings.Fields(val)
+			if len(fields) > 0 {
+				return strings.ToLower(filepath.Base(fields[0]))
+			}
+		}
+	}
+	return ""
+}
+
+func extractDesktopName(desktopPath string) string {
+	if desktopPath == "" {
+		return ""
+	}
+	data, err := os.ReadFile(desktopPath)
+	if err != nil {
+		return ""
+	}
+	inEntry := false
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inEntry = strings.EqualFold(trimmed, "[Desktop Entry]")
+			continue
+		}
+		if inEntry && strings.HasPrefix(trimmed, "Name=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "Name="))
+		}
+	}
+	return ""
+}
+
+func pickBestExecutable(candidates []string, appName, execHint, rootDir string) string {
+	appLower := strings.ToLower(appName)
+	// Strip trailing version segments from appName for looser matching (e.g. "idea-2026.3.1" -> "idea", "my-app-1.2.0" -> "my-app")
+	appCore := appLower
+	parts := strings.Split(appLower, "-")
+	for i, part := range parts {
+		if i > 0 && len(part) > 0 && ((part[0] >= '0' && part[0] <= '9') || (part[0] == 'v' && len(part) > 1 && part[1] >= '0' && part[1] <= '9')) {
+			appCore = strings.Join(parts[:i], "-")
+			break
+		}
+	}
+
+	helperNames := map[string]bool{
+		"chrome-sandbox":          true,
+		"chrome_crashpad_handler": true,
+		"crashpad_handler":        true,
+		"nacl_helper":             true,
+		"nacl_helper_bootstrap":   true,
+		"xdg-open":                true,
+		"xdg-settings":            true,
+		"fsnotifier":              true,
+		"restarter":               true,
+		"format.sh":               true,
+		"inspect.sh":              true,
+		"ltedit.sh":               true,
+		"remote-dev-server":       true,
+		"remote-dev-server.sh":    true,
+		"uninstall":               true,
+		"update":                  true,
+	}
+
+	bestScore := -10000
+	best := candidates[0]
+
+	for _, c := range candidates {
+		base := strings.ToLower(filepath.Base(c))
+		baseNoExt := strings.TrimSuffix(strings.TrimSuffix(base, ".sh"), ".appimage")
+		rel, _ := filepath.Rel(rootDir, c)
+		relLower := strings.ToLower(rel)
+		score := 0
+
+		if execHint != "" && (base == execHint || baseNoExt == execHint) {
+			score += 250
+		}
+		if base == appLower || base == appLower+".appimage" || baseNoExt == appLower {
+			score += 200
+		} else if appCore != "" && (base == appCore || baseNoExt == appCore) {
+			score += 170
+		} else if strings.Contains(base, appLower) {
+			score += 120
+		} else if appCore != "" && len(appCore) >= 3 && strings.Contains(base, appCore) {
+			score += 90
+		}
+
+		if strings.Contains(relLower, "/bin/") || strings.HasPrefix(relLower, "bin/") {
+			score += 40
+		}
+		// Prefer shallow depth over deeply nested internal tools
+		depth := strings.Count(relLower, string(filepath.Separator))
+		score -= depth * 5
+
+		// Penalize known auxiliary/helper binaries and internal module directories
+		if helperNames[base] {
+			score -= 300
+		}
+		if strings.Contains(relLower, "node_modules") || strings.Contains(relLower, "/extensions/") || strings.Contains(relLower, "/plugins/") || strings.Contains(relLower, "/lib/") {
+			score -= 150
+		}
+		// Slightly prefer native binary over .sh wrapper when same basename (e.g. idea vs idea.sh)
+		if !strings.HasSuffix(base, ".sh") {
+			score += 10
+		}
+
+		if score > bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+
+	return best
+}
+
+// isExecutable checks if file is a runnable ELF binary or has executable bits/shebang
 func isExecutable(path string, info os.FileInfo) bool {
+	lower := strings.ToLower(info.Name())
+	// Skip shared libraries even if marked executable
+	if strings.HasSuffix(lower, ".so") || strings.Contains(lower, ".so.") {
+		return false
+	}
+
 	// Mode check
 	if info.Mode()&0111 != 0 {
-		// Test if it's an ELF file
+		// Test if it's an ELF executable
 		if file, err := os.Open(path); err == nil {
 			defer file.Close()
 			header := make([]byte, 4)
 			if _, err := file.Read(header); err == nil {
 				if bytes.Equal(header, []byte{0x7f, 'E', 'L', 'F'}) {
-					// Verify ELF architecture
-					if _, err := elf.Open(path); err == nil {
-						return true
+					if ef, err := elf.Open(path); err == nil {
+						defer ef.Close()
+						if ef.Type == elf.ET_EXEC {
+							return true
+						}
+						if ef.Type == elf.ET_DYN {
+							for _, prog := range ef.Progs {
+								if prog.Type == elf.PT_INTERP {
+									return true
+								}
+							}
+						}
+						return false
 					}
 				}
 			}
@@ -450,6 +628,57 @@ func extractTarXz(src, dest string) error {
 	return cmd.Run()
 }
 
+func extractDeb(src, dest string) error {
+	// Prefer dpkg-deb if available
+	if _, err := exec.LookPath("dpkg-deb"); err == nil {
+		if out, err := exec.Command("dpkg-deb", "-x", src, dest).CombinedOutput(); err == nil {
+			return nil
+		} else {
+			return fmt.Errorf("dpkg-deb failed: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+	}
+
+	// Fallback for non-Debian distros (Arch, Fedora, etc.) using ar or bsdtar
+	tmpDir, err := os.MkdirTemp("", "omnipack_deb_*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	arCmd := exec.Command("ar", "x", src)
+	arCmd.Dir = tmpDir
+	if err := arCmd.Run(); err != nil {
+		// Try bsdtar on the .deb directly if ar failed
+		if err2 := exec.Command("bsdtar", "-xf", src, "-C", tmpDir).Run(); err2 != nil {
+			return fmt.Errorf("could not unpack .deb archive: %w", err)
+		}
+	}
+
+	dataArchives, _ := filepath.Glob(filepath.Join(tmpDir, "data.tar*"))
+	if len(dataArchives) == 0 {
+		return fmt.Errorf("data.tar.* payload not found inside .deb")
+	}
+
+	dataArchive := dataArchives[0]
+	if _, err := exec.LookPath("bsdtar"); err == nil {
+		if out, err := exec.Command("bsdtar", "-xf", dataArchive, "-C", dest).CombinedOutput(); err == nil {
+			return nil
+		} else {
+			return fmt.Errorf("bsdtar extract failed: %s (%w)", strings.TrimSpace(string(out)), err)
+		}
+	}
+	if out, err := exec.Command("tar", "-xf", dataArchive, "-C", dest).CombinedOutput(); err != nil {
+		return fmt.Errorf("tar extract failed: %s (%w)", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func isWithinDest(target, dest string) bool {
+	cleanDest := filepath.Clean(dest)
+	cleanTarget := filepath.Clean(target)
+	return cleanTarget == cleanDest || strings.HasPrefix(cleanTarget, cleanDest+string(filepath.Separator))
+}
+
 func untar(r io.Reader, dest string) error {
 	tr := tar.NewReader(r)
 	for {
@@ -463,7 +692,7 @@ func untar(r io.Reader, dest string) error {
 
 		// Zip-slip protection
 		target := filepath.Join(dest, header.Name)
-		if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(dest)) {
+		if !isWithinDest(target, dest) {
 			continue
 		}
 
@@ -472,7 +701,11 @@ func untar(r io.Reader, dest string) error {
 			_ = os.MkdirAll(target, 0755)
 		case tar.TypeReg, tar.TypeRegA:
 			_ = os.MkdirAll(filepath.Dir(target), 0755)
-			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, os.FileMode(header.Mode))
+			mode := os.FileMode(header.Mode)
+			if mode.Perm() == 0 {
+				mode = 0644
+			}
+			outFile, err := os.OpenFile(target, os.O_CREATE|os.O_RDWR|os.O_TRUNC, mode)
 			if err != nil {
 				continue
 			}
@@ -497,7 +730,7 @@ func extractZip(src, dest string) error {
 	for _, f := range r.File {
 		target := filepath.Join(dest, f.Name)
 		// Zip-slip protection
-		if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(dest)) {
+		if !isWithinDest(target, dest) {
 			continue
 		}
 
@@ -512,7 +745,11 @@ func extractZip(src, dest string) error {
 			continue
 		}
 
-		outFile, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
+		mode := f.Mode()
+		if mode.Perm() == 0 {
+			mode = 0644
+		}
+		outFile, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
 		if err != nil {
 			rc.Close()
 			continue
@@ -542,29 +779,57 @@ func copyFile(src, dst string) error {
 	return err
 }
 
+func normalizeSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' {
+			b.WriteRune(r)
+			prevDash = false
+		} else if r == '-' || r == ' ' || r == '\t' || r == '/' {
+			if !prevDash && b.Len() > 0 {
+				b.WriteRune('-')
+				prevDash = true
+			}
+		}
+	}
+	res := strings.Trim(b.String(), "-._")
+	if res == "" {
+		return "app"
+	}
+	return res
+}
+
 func sanitizeAppName(customName, baseName string) string {
-	if customName != "" {
-		return strings.ToLower(strings.TrimSpace(customName))
+	if strings.TrimSpace(customName) != "" {
+		return normalizeSlug(customName)
 	}
 	name := strings.ToLower(baseName)
 	for _, ext := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".deb", ".rpm"} {
 		name = strings.TrimSuffix(name, ext)
 	}
 	// Remove common architecture and OS tags
-	for _, tag := range []string{"-linux-amd64", "-linux-x86_64", "-linux-aarch64", "-linux-arm64", "_amd64", "_x86_64", "_aarch64", "-x86_64", "-amd64", "-aarch64", "-arm64", "-linux64", "-linux", "_linux"} {
+	for _, tag := range []string{
+		"-linux-amd64", "-linux-x86_64", "-linux-x64", "-linux-aarch64", "-linux-arm64",
+		"_linux_amd64", "_linux_x86_64", "_linux_x64",
+		"_amd64", "_x86_64", "_x64", "_aarch64", "_arm64",
+		"-x86_64", "-x64", "-amd64", "-aarch64", "-arm64",
+		"-linux64", "-linux", "_linux",
+	} {
 		name = strings.TrimSuffix(name, tag)
 	}
-	// Strip version numbers if at end e.g. "neovim-0.10.0" -> "neovim"
+	// Strip version numbers if at end e.g. "neovim-v0.10.0" -> "neovim"
 	parts := strings.Split(name, "-v")
-	if len(parts) > 1 {
-		return parts[0]
+	if len(parts) > 1 && parts[0] != "" {
+		name = parts[0]
 	}
-	return name
+	return normalizeSlug(name)
 }
 
 func extractVersionFromFileName(fileName string) string {
 	lower := strings.ToLower(fileName)
-	for _, ext := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage"} {
+	for _, ext := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".appimage", ".deb", ".rpm"} {
 		lower = strings.TrimSuffix(lower, ext)
 	}
 	parts := strings.Split(lower, "-")
@@ -580,8 +845,17 @@ func formatDisplayName(appName string) string {
 	if appName == "" {
 		return "Application"
 	}
-	r := []rune(appName)
-	return strings.ToUpper(string(r[0])) + string(r[1:])
+	words := strings.FieldsFunc(appName, func(r rune) bool {
+		return r == '-' || r == '_' || r == ' '
+	})
+	if len(words) == 0 {
+		return appName
+	}
+	for i, w := range words {
+		r := []rune(w)
+		words[i] = strings.ToUpper(string(r[0])) + string(r[1:])
+	}
+	return strings.Join(words, " ")
 }
 
 func extractAppImageMetadata(appImagePath, targetDir, cleanName string) (string, string) {
@@ -764,6 +1038,16 @@ func createDesktopShortcut(desktopSourcePath, appName string) string {
 	return targetPath
 }
 
+// formatDesktopExec quotes an executable path according to the Freedesktop Desktop Entry Spec.
+func formatDesktopExec(execPath string) string {
+	needsQuote := strings.ContainsAny(execPath, " \t\n\"'\\><~|&;$*?#()`")
+	if !needsQuote {
+		return execPath
+	}
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
+	return `"` + replacer.Replace(execPath) + `"`
+}
+
 func generateDesktopEntry(destPath, appName, execPath, iconPath, workDir string) error {
 	displayName := formatDisplayName(appName)
 	icon := iconPath
@@ -777,6 +1061,7 @@ func generateDesktopEntry(destPath, appName, execPath, iconPath, workDir string)
 	}
 
 	content := fmt.Sprintf(`[Desktop Entry]
+Version=1.0
 Type=Application
 Name=%s
 GenericName=%s Application
@@ -784,10 +1069,10 @@ Comment=Installed via Omnipack
 Exec=%s %%U
 %sIcon=%s
 Terminal=false
-Categories=Utility;Application;
+Categories=Utility;
 StartupNotify=true
 StartupWMClass=%s
-`, displayName, displayName, execPath, pathLine, icon, appName)
+`, displayName, displayName, formatDesktopExec(execPath), pathLine, icon, appName)
 
 	return os.WriteFile(destPath, []byte(content), 0644)
 }
@@ -798,8 +1083,14 @@ func updateDesktopEntry(sourcePath, destPath, execPath, iconPath, appName, workD
 		return generateDesktopEntry(destPath, appName, execPath, iconPath, workDir)
 	}
 
+	quotedExec := formatDesktopExec(execPath)
 	lines := strings.Split(string(data), "\n")
-	var newLines []string
+	var mainLines []string
+	var extraSections []string
+	inMainEntry := false
+	seenMainEntry := false
+	inExtraSection := false
+
 	hasExec := false
 	hasIcon := false
 	hasPath := false
@@ -807,44 +1098,84 @@ func updateDesktopEntry(sourcePath, destPath, execPath, iconPath, appName, workD
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if strings.EqualFold(trimmed, "[Desktop Entry]") && !seenMainEntry {
+				inMainEntry = true
+				seenMainEntry = true
+				inExtraSection = false
+				mainLines = append(mainLines, "[Desktop Entry]")
+			} else {
+				inMainEntry = false
+				inExtraSection = true
+				extraSections = append(extraSections, line)
+			}
+			continue
+		}
+
+		if inExtraSection {
+			// Update Exec in Desktop Actions if they refer to an unqualified command, otherwise keep
+			if strings.HasPrefix(trimmed, "Exec=") {
+				extraSections = append(extraSections, "Exec="+quotedExec+" %U")
+			} else {
+				extraSections = append(extraSections, line)
+			}
+			continue
+		}
+
+		if !inMainEntry && !seenMainEntry {
+			// Comments or blank lines before [Desktop Entry]
+			mainLines = append(mainLines, line)
+			continue
+		}
+
 		if strings.HasPrefix(trimmed, "Exec=") {
-			newLines = append(newLines, "Exec="+execPath+" %U")
+			mainLines = append(mainLines, "Exec="+quotedExec+" %U")
 			hasExec = true
 		} else if strings.HasPrefix(trimmed, "TryExec=") {
-			// Update TryExec to point to installed executable so desktop managers do not hide it
-			newLines = append(newLines, "TryExec="+execPath)
+			// TryExec must be an unquoted file path per Desktop Entry spec
+			mainLines = append(mainLines, "TryExec="+execPath)
+		} else if strings.HasPrefix(trimmed, "DBusActivatable=") ||
+			strings.HasPrefix(trimmed, "Hidden=") ||
+			strings.HasPrefix(trimmed, "NoDisplay=") {
+			// Ensure desktop launcher runs Exec= and is visible in app launchers
+			continue
 		} else if strings.HasPrefix(trimmed, "Icon=") {
 			if iconPath != "" {
-				newLines = append(newLines, "Icon="+iconPath)
+				mainLines = append(mainLines, "Icon="+iconPath)
 			} else {
-				newLines = append(newLines, "Icon=application-x-executable")
+				mainLines = append(mainLines, "Icon=application-x-executable")
 			}
 			hasIcon = true
 		} else if strings.HasPrefix(trimmed, "Path=") {
 			if workDir != "" {
-				newLines = append(newLines, "Path="+workDir)
+				mainLines = append(mainLines, "Path="+workDir)
 			}
 			hasPath = true
 		} else if strings.HasPrefix(trimmed, "StartupWMClass=") {
 			hasWMClass = true
-			newLines = append(newLines, line)
+			mainLines = append(mainLines, line)
 		} else {
-			newLines = append(newLines, line)
+			mainLines = append(mainLines, line)
 		}
 	}
 
-	if !hasExec {
-		newLines = append(newLines, "Exec="+execPath+" %U")
-	}
-	if !hasIcon && iconPath != "" {
-		newLines = append(newLines, "Icon="+iconPath)
-	}
-	if !hasPath && workDir != "" {
-		newLines = append(newLines, "Path="+workDir)
-	}
-	if !hasWMClass {
-		newLines = append(newLines, "StartupWMClass="+appName)
+	if !seenMainEntry {
+		return generateDesktopEntry(destPath, appName, execPath, iconPath, workDir)
 	}
 
-	return os.WriteFile(destPath, []byte(strings.Join(newLines, "\n")), 0644)
+	if !hasExec {
+		mainLines = append(mainLines, "Exec="+quotedExec+" %U")
+	}
+	if !hasIcon && iconPath != "" {
+		mainLines = append(mainLines, "Icon="+iconPath)
+	}
+	if !hasPath && workDir != "" {
+		mainLines = append(mainLines, "Path="+workDir)
+	}
+	if !hasWMClass {
+		mainLines = append(mainLines, "StartupWMClass="+appName)
+	}
+
+	allLines := append(mainLines, extraSections...)
+	return os.WriteFile(destPath, []byte(strings.Join(allLines, "\n")), 0644)
 }

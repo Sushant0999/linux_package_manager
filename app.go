@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
@@ -50,14 +52,17 @@ func NewApp() *App {
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 
-	// Ensure Omnipack desktop icon exists on startup
+	// Ensure Omnipack desktop entry and desktop icon exist on startup
 	go func() {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		appLauncher := filepath.Join(home, ".local", "share", "applications", "omnipack.desktop")
 		desktopDir := getDesktopDir()
-		if desktopDir != "" {
-			shortcut := filepath.Join(desktopDir, "omnipack.desktop")
-			if !fileExists(shortcut) {
-				_, _ = a.CreateOmnipackDesktopIcon()
-			}
+		shortcutMissing := desktopDir != "" && !fileExists(filepath.Join(desktopDir, "omnipack.desktop"))
+		if !fileExists(appLauncher) || shortcutMissing {
+			_, _ = a.CreateOmnipackDesktopIcon()
 		}
 	}()
 }
@@ -172,16 +177,25 @@ func (a *App) GetInstalledApps() ([]models.InstalledApp, error) {
 func (a *App) UninstallApp(appName string, source string) error {
 	a.log(fmt.Sprintf("Uninstalling app '%s' (source: %s)...", appName, source))
 
-	if source == "flatpak" {
-		out, err := a.packageManager.UninstallPackage(appName, "flatpak")
-		a.log(out)
-		return err
-	}
-
-	if source == "pacman" || source == "apt" || source == "dnf" {
+	if source == "flatpak" || source == "pacman" || source == "apt" || source == "dnf" || source == "snap" {
 		out, err := a.packageManager.UninstallPackage(appName, source)
-		a.log(out)
-		return err
+		if strings.TrimSpace(out) != "" {
+			a.log(out)
+		}
+		if err != nil {
+			a.log(fmt.Sprintf("Uninstall error: %v", err))
+			return err
+		}
+		// Remove any Desktop shortcut Omnipack created during installation
+		if desktopDir := getDesktopDir(); desktopDir != "" {
+			_ = os.Remove(filepath.Join(desktopDir, appName+".desktop"))
+			_ = os.Remove(filepath.Join(desktopDir, strings.ToLower(appName)+".desktop"))
+		}
+		if home, hErr := os.UserHomeDir(); hErr == nil {
+			_ = exec.Command("update-desktop-database", filepath.Join(home, ".local", "share", "applications")).Run()
+		}
+		a.log(fmt.Sprintf("Cleanly uninstalled %s via %s", appName, source))
+		return nil
 	}
 
 	// Direct sideloaded app
@@ -224,28 +238,88 @@ func (a *App) InstallSystemPackage(pkgName string, backend string) (string, erro
 	return out, nil
 }
 
-// LaunchApp launches the executable or desktop entry
+// LaunchApp launches the executable or desktop entry cleanly in a detached session
 func (a *App) LaunchApp(appName string) error {
-	// Look up in manifest
+	a.log(fmt.Sprintf("Launching %s...", appName))
+
+	// 1. Look up in manifest (case-insensitive match by Name or DisplayName)
 	if a.manifestStore != nil {
 		apps, err := a.manifestStore.ListInstalled()
 		if err == nil {
 			for _, app := range apps {
-				if app.Name == appName {
-					cmdPath := app.ExecutablePath
-					if len(app.Symlinks) > 0 {
-						cmdPath = app.Symlinks[0]
+				if strings.EqualFold(app.Name, appName) || strings.EqualFold(app.DisplayName, appName) {
+					execPath := ""
+					if fileExists(app.ExecutablePath) {
+						execPath = app.ExecutablePath
+					} else {
+						for _, sym := range app.Symlinks {
+							if resolved, rErr := filepath.EvalSymlinks(sym); rErr == nil && fileExists(resolved) {
+								execPath = resolved
+								break
+							}
+							if fileExists(sym) {
+								execPath = sym
+								break
+							}
+						}
 					}
-					cmd := exec.Command(cmdPath)
-					return cmd.Start()
+
+					workDir := app.InstallDir
+					if execPath != "" {
+						workDir = filepath.Dir(execPath)
+						_ = os.Chmod(execPath, 0755)
+						err := launchCommandDetached(execPath, workDir, nil)
+						if err != nil && strings.HasSuffix(strings.ToLower(execPath), ".appimage") {
+							// Retry AppImage without FUSE if FUSE is missing or blocked
+							err = launchCommandDetached(execPath, workDir, []string{"APPIMAGE_EXTRACT_AND_RUN=1"})
+						}
+						if err == nil {
+							return nil
+						}
+						a.log(fmt.Sprintf("Direct launch failed (%v), trying desktop launcher fallback...", err))
+					}
+
+					// Fallback to .desktop launcher via gio / gtk-launch
+					desktopPath := app.DesktopEntry
+					if !fileExists(desktopPath) {
+						home, _ := os.UserHomeDir()
+						desktopPath = filepath.Join(home, ".local", "share", "applications", app.Name+".desktop")
+					}
+					if fileExists(desktopPath) {
+						if err := launchDesktopFile(desktopPath); err == nil {
+							return nil
+						}
+					}
+
+					if execPath == "" {
+						return fmt.Errorf("executable not found for %s", appName)
+					}
+					return fmt.Errorf("failed to launch %s", appName)
 				}
 			}
 		}
 	}
 
-	// Try running directly
-	cmd := exec.Command(appName)
-	return cmd.Start()
+	// 2. Check system/Flatpak desktop file
+	if desktopFile := findPackageDesktopFile(appName); desktopFile != "" {
+		if err := launchDesktopFile(desktopFile); err == nil {
+			return nil
+		}
+	}
+
+	// 3. Flatpak fallback if appName is a Flatpak ID (e.g. org.videolan.VLC)
+	if a.systemInfo.HasFlatpak && strings.Count(appName, ".") >= 2 {
+		if _, err := exec.LookPath("flatpak"); err == nil {
+			return launchCommandDetached("flatpak", "", nil, "run", appName)
+		}
+	}
+
+	// 4. Fallback to PATH lookup
+	if binPath, err := exec.LookPath(appName); err == nil {
+		return launchCommandDetached(binPath, "", nil)
+	}
+
+	return fmt.Errorf("could not locate executable or desktop launcher for %s", appName)
 }
 
 // OpenAppDirectory opens the application folder in the system file manager
@@ -288,9 +362,11 @@ func (a *App) CreateOmnipackDesktopIcon() (map[string]interface{}, error) {
 		return nil, err
 	}
 
-	// 1. Locate Omnipack executable
+	// 1. Locate Omnipack executable (prefer AppImage path if running inside AppImage)
 	execPath := ""
-	if binPath := filepath.Join(home, ".local", "bin", "omnipack"); fileExists(binPath) {
+	if appImageEnv := os.Getenv("APPIMAGE"); appImageEnv != "" && fileExists(appImageEnv) {
+		execPath = appImageEnv
+	} else if binPath := filepath.Join(home, ".local", "bin", "omnipack"); fileExists(binPath) {
 		execPath = binPath
 	} else if currentExec, err := os.Executable(); err == nil && currentExec != "" {
 		execPath = currentExec
@@ -331,6 +407,7 @@ func (a *App) CreateOmnipackDesktopIcon() (map[string]interface{}, error) {
 		destPixmap := filepath.Join(pixmapsDir, "omnipack.png")
 		if copyErr := copyAppFile(iconPath, destHicolor); copyErr == nil {
 			_ = os.Chmod(destHicolor, 0644)
+			iconPath = destHicolor
 		}
 		if copyErr := copyAppFile(iconPath, destPixmap); copyErr == nil {
 			_ = os.Chmod(destPixmap, 0644)
@@ -338,6 +415,10 @@ func (a *App) CreateOmnipackDesktopIcon() (map[string]interface{}, error) {
 	}
 
 	// 3. Desktop entry content
+	workDirLine := ""
+	if filepath.IsAbs(execPath) {
+		workDirLine = fmt.Sprintf("Path=%s\n", filepath.Dir(execPath))
+	}
 	desktopContent := fmt.Sprintf(`[Desktop Entry]
 Version=1.0
 Type=Application
@@ -345,14 +426,14 @@ Name=Omnipack
 GenericName=Universal Linux App Manager
 Comment=Install, manage, and remove applications from URLs, archives, AppImages, and system repositories
 Exec=%s %%U
-Icon=%s
+%sIcon=%s
 Terminal=false
 Categories=System;PackageManager;Utility;
 Keywords=package;manager;install;apt;pacman;flatpak;appimage;archive;
 StartupNotify=true
 StartupWMClass=omnipack
 MimeType=application/x-tar;application/zip;application/x-bzip2;application/x-xz;application/vnd.appimage;
-`, execPath, iconPath)
+`, formatDesktopExec(execPath), workDirLine, iconPath)
 
 	// 4. Install application launcher ~/.local/share/applications/omnipack.desktop
 	appsDir := filepath.Join(home, ".local", "share", "applications")
@@ -534,4 +615,129 @@ func createDesktopShortcutFromFile(sourceDesktopFile, targetName string) string 
 	_ = os.Chmod(destPath, 0755)
 	_ = exec.Command("gio", "set", destPath, "metadata::trusted", "true").Run()
 	return destPath
+}
+
+func formatDesktopExec(execPath string) string {
+	needsQuote := strings.ContainsAny(execPath, " \t\n\"'\\><~|&;$*?#()`")
+	if !needsQuote {
+		return execPath
+	}
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
+	return `"` + replacer.Replace(execPath) + `"`
+}
+
+func launchDesktopFile(desktopPath string) error {
+	if _, err := exec.LookPath("gio"); err == nil {
+		if err := launchCommandDetached("gio", "", nil, "launch", desktopPath); err == nil {
+			return nil
+		}
+	}
+	if _, err := exec.LookPath("gtk-launch"); err == nil {
+		return launchCommandDetached("gtk-launch", "", nil, filepath.Base(desktopPath))
+	}
+	return fmt.Errorf("neither gio nor gtk-launch is available")
+}
+
+func launchCommandDetached(bin string, workDir string, extraEnv []string, args ...string) error {
+	cmd := exec.Command(bin, args...)
+	if workDir != "" {
+		if st, err := os.Stat(workDir); err == nil && st.IsDir() {
+			cmd.Dir = workDir
+		}
+	}
+	cmd.Env = sanitizedLaunchEnv(extraEnv)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	home, _ := os.UserHomeDir()
+	logPath := ""
+	var logFile *os.File
+	if home != "" {
+		cacheDir := filepath.Join(home, ".cache", "lpm")
+		_ = os.MkdirAll(cacheDir, 0755)
+		logPath = filepath.Join(cacheDir, "launch.log")
+		if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); err == nil {
+			logFile = f
+			cmd.Stdout = f
+			cmd.Stderr = f
+		}
+	}
+
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return err
+	}
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			snippet := readLastLogLines(logPath, 5)
+			if snippet != "" {
+				return fmt.Errorf("%v: %s", err, snippet)
+			}
+			return err
+		}
+		return nil
+	case <-time.After(300 * time.Millisecond):
+		return nil
+	}
+}
+
+func sanitizedLaunchEnv(extraEnv []string) []string {
+	appDir := os.Getenv("APPDIR")
+	var env []string
+
+	for _, kv := range os.Environ() {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		// Strip AppImage runtime variables from Omnipack so launched apps run cleanly
+		switch key {
+		case "APPIMAGE", "APPDIR", "ARGV0", "OWD":
+			continue
+		case "LD_LIBRARY_PATH", "PATH":
+			if appDir != "" {
+				parts := strings.Split(val, string(os.PathListSeparator))
+				var kept []string
+				for _, p := range parts {
+					if p != "" && !strings.HasPrefix(p, appDir) {
+						kept = append(kept, p)
+					}
+				}
+				val = strings.Join(kept, string(os.PathListSeparator))
+			}
+		}
+		env = append(env, key+"="+val)
+	}
+
+	env = append(env, extraEnv...)
+	return env
+}
+
+func readLastLogLines(path string, maxLines int) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.TrimSpace(strings.Join(lines, " | "))
 }
